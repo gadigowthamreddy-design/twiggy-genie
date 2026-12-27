@@ -2,9 +2,10 @@
 import traceback
 import sqlite3
 import json
-import hashlib
 import uuid
 import time
+import os
+import hmac
 
 from pathlib import Path
 from pydantic import AnyHttpUrl
@@ -58,30 +59,18 @@ class TwiggyTokenVerifier(TokenVerifier):
 
     async def verify_token(self, token: str) -> AccessToken | None:
 
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
-        conn = get_db()
+        expected_token = os.getenv("EVALUATION_TOKEN", "")
 
-        try:
-            user = conn.execute(
-                """
-                SELECT user_id
-                FROM eval_tokens
-                WHERE token_hash = ?
-                """,
-                (token_hash,)
-            ).fetchone()
-        finally:
-            conn.close()
-
-        if not user:
+        if not expected_token:
             return None
 
-        user_id = user["user_id"]
+        if not hmac.compare_digest(token, expected_token):
+            return None
 
         return AccessToken(
             token=token,
-            client_id=user_id,
-            subject=user_id,
+            client_id="twiggy-test-user",
+            subject="twiggy-test-user",
             scopes=["twiggy"]
         )
 
