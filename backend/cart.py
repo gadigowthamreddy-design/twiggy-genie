@@ -1,21 +1,76 @@
 
 import sqlite3
 import json
+import hashlib
+
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    Depends
+)
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/cart", tags=["Cart"])
 
 DB_PATH = Path(__file__).resolve().parent / "twiggy.db"
 
+security = HTTPBearer(auto_error=False)
+
 
 # DATABASE CONNECTION
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+# BEARER TOKEN AUTHENTICATION
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication token required."
+        )
+
+    token = credentials.credentials
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+
+    conn = get_db()
+
+    try:
+        # Find user associated with token
+        user = conn.execute("""
+            SELECT user_id
+            FROM eval_tokens
+            WHERE token_hash = ?
+        """, (token_hash,)).fetchone()
+
+        if not user:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid authentication token."
+            )
+
+        return user["user_id"]
+
+    finally:
+        conn.close()
+
+
+# VERIFY USER OWNERSHIP
+def verify_user(requested_user_id, authenticated_user_id):
+
+    if requested_user_id != authenticated_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot access another user's cart."
+        )
 
 
 # REQUEST MODELS
@@ -44,19 +99,15 @@ def check_food_safety(dish, profile):
 
     diet = profile["diet"].lower()
 
-    # Vegetarian check
     if diet == "veg" and dish["veg_type"] != "veg":
         return "This dish is not suitable for vegetarian users."
 
-    # Jain check
     if diet == "jain" and not dish["jain_friendly"]:
         return "This dish is not Jain-friendly."
 
-    # Eggetarian check
     if diet == "eggetarian" and dish["veg_type"] == "nonveg":
         return "Non-vegetarian dishes are not allowed for eggetarian users."
 
-    # Allergen check
     user_allergens = json.loads(profile["allergens"] or "[]")
     dish_allergens = json.loads(dish["allergens"] or "[]")
 
@@ -78,16 +129,19 @@ def check_food_safety(dish, profile):
 
 # ADD ITEM TO CART
 @router.post("/add")
-def add_to_cart(item: CartItem):
+def add_to_cart(
+    item: CartItem,
+    authenticated_user_id: str = Depends(get_current_user)
+):
+
+    verify_user(item.user_id, authenticated_user_id)
 
     conn = get_db()
 
     try:
-
-        # Get user profile
         profile = conn.execute(
             "SELECT * FROM profiles WHERE user_id = ?",
-            (item.user_id,)
+            (authenticated_user_id,)
         ).fetchone()
 
         if not profile:
@@ -96,7 +150,6 @@ def add_to_cart(item: CartItem):
                 detail="Please create your profile before adding food."
             )
 
-        # Get dish
         dish = conn.execute(
             "SELECT * FROM dishes WHERE id = ?",
             (item.dish_id,)
@@ -105,37 +158,28 @@ def add_to_cart(item: CartItem):
         if not dish:
             raise HTTPException(
                 status_code=404,
-                detail="Dish not found"
+                detail="Dish not found."
             )
 
-        # Food safety check
         error = check_food_safety(dish, profile)
 
         if error:
-            raise HTTPException(
-                status_code=400,
-                detail=error
-            )
+            raise HTTPException(status_code=400, detail=error)
 
-        # Get or create cart
         cart = conn.execute(
             "SELECT id FROM carts WHERE user_id = ?",
-            (item.user_id,)
+            (authenticated_user_id,)
         ).fetchone()
 
         if not cart:
-
             cursor = conn.execute(
                 "INSERT INTO carts (user_id) VALUES (?)",
-                (item.user_id,)
+                (authenticated_user_id,)
             )
-
             cart_id = cursor.lastrowid
-
         else:
             cart_id = cart["id"]
 
-        # Check existing item
         existing = conn.execute("""
             SELECT id, quantity
             FROM cart_items
@@ -143,7 +187,6 @@ def add_to_cart(item: CartItem):
         """, (cart_id, item.dish_id)).fetchone()
 
         if existing:
-
             new_quantity = existing["quantity"] + item.quantity
 
             if new_quantity > 20:
@@ -159,7 +202,6 @@ def add_to_cart(item: CartItem):
             """, (new_quantity, existing["id"]))
 
         else:
-
             conn.execute("""
                 INSERT INTO cart_items
                 (cart_id, dish_id, quantity)
@@ -180,22 +222,23 @@ def add_to_cart(item: CartItem):
 
 # VIEW CART
 @router.get("/{user_id}")
-def view_cart(user_id: str):
+def view_cart(
+    user_id: str,
+    authenticated_user_id: str = Depends(get_current_user)
+):
+
+    verify_user(user_id, authenticated_user_id)
 
     conn = get_db()
 
     try:
-
         cart = conn.execute(
             "SELECT id FROM carts WHERE user_id = ?",
-            (user_id,)
+            (authenticated_user_id,)
         ).fetchone()
 
         if not cart:
-            return {
-                "items": [],
-                "total": 0
-            }
+            return {"items": [], "total": 0}
 
         rows = conn.execute("""
             SELECT
@@ -210,7 +253,6 @@ def view_cart(user_id: str):
         """, (cart["id"],)).fetchall()
 
         items = [dict(row) for row in rows]
-
         total = sum(row["subtotal"] for row in items)
 
         return {
@@ -224,16 +266,19 @@ def view_cart(user_id: str):
 
 # PREVIEW ORDER
 @router.post("/preview")
-def preview_order(request: PreviewRequest):
+def preview_order(
+    request: PreviewRequest,
+    authenticated_user_id: str = Depends(get_current_user)
+):
+
+    verify_user(request.user_id, authenticated_user_id)
 
     conn = get_db()
 
     try:
-
-        # Get profile
         profile = conn.execute(
             "SELECT * FROM profiles WHERE user_id = ?",
-            (request.user_id,)
+            (authenticated_user_id,)
         ).fetchone()
 
         if not profile:
@@ -242,10 +287,9 @@ def preview_order(request: PreviewRequest):
                 detail="User profile not found."
             )
 
-        # Get cart
         cart = conn.execute(
             "SELECT id FROM carts WHERE user_id = ?",
-            (request.user_id,)
+            (authenticated_user_id,)
         ).fetchone()
 
         if not cart:
@@ -254,7 +298,6 @@ def preview_order(request: PreviewRequest):
                 detail="Your cart is empty."
             )
 
-        # Get cart items and restaurant
         rows = conn.execute("""
             SELECT
                 d.id AS dish_id,
@@ -281,7 +324,6 @@ def preview_order(request: PreviewRequest):
                 detail="Your cart is empty."
             )
 
-        # One restaurant per order
         restaurant_ids = {
             row["restaurant_id"] for row in rows
         }
@@ -292,7 +334,6 @@ def preview_order(request: PreviewRequest):
                 detail="Please order from one restaurant at a time."
             )
 
-        # Restaurant availability
         if not rows[0]["is_open"]:
             raise HTTPException(
                 status_code=400,
@@ -303,9 +344,7 @@ def preview_order(request: PreviewRequest):
         total = 0
         preparation_times = []
 
-        # Validate every dish
         for row in rows:
-
             error = check_food_safety(row, profile)
 
             if error:
@@ -315,7 +354,6 @@ def preview_order(request: PreviewRequest):
                 )
 
             subtotal = row["price"] * row["quantity"]
-
             total += subtotal
 
             if row["prep_minutes"] is not None:
@@ -329,16 +367,14 @@ def preview_order(request: PreviewRequest):
                 "subtotal": round(subtotal, 2)
             })
 
-        # Preparation time estimate
         prep_minutes = (
             max(preparation_times)
             if preparation_times else None
         )
 
-        # Preview response
         return {
             "status": "PREVIEW",
-            "user_id": request.user_id,
+            "user_id": authenticated_user_id,
             "restaurant": rows[0]["restaurant_name"],
             "city": rows[0]["restaurant_city"],
             "items": items,

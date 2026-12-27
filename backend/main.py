@@ -1,10 +1,14 @@
-
 import sqlite3
 import json
+import secrets
+import hashlib
+import uuid
+
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Literal
 
 from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from cart import router as cart_router
 from profile import router as profile_router
@@ -20,16 +24,89 @@ app = FastAPI(
 DB_PATH = Path(__file__).resolve().parent / "twiggy.db"
 
 
+# DATABASE CONNECTION
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+# EVALUATION PROFILE MODEL
+class EvalProfile(BaseModel):
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"]
+    allergens: list[str] = Field(default_factory=list)
+    city: str = Field(min_length=1)
+    budget: float = Field(default=500, gt=0)
 
 
 # REGISTER ROUTERS
 app.include_router(cart_router)
 app.include_router(profile_router)
 app.include_router(orders_router)
+
+
+# CREATE EVALUATION TOKEN
+@app.post("/api/eval/token")
+def create_eval_token(profile: EvalProfile):
+
+    user_id = "eval_" + uuid.uuid4().hex
+
+    # Generate secure token
+    token = secrets.token_urlsafe(32)
+
+    # Hash token before storing
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+
+    conn = get_db()
+
+    try:
+        # Create token table
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS eval_tokens (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Create new evaluation user
+        conn.execute("""
+            INSERT INTO profiles
+            (user_id, name, address, city, diet, allergens, budget)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            user_id,
+            "Evaluation User",
+            profile.city,
+            profile.city,
+            profile.diet,
+            json.dumps(profile.allergens),
+            profile.budget
+        ))
+
+        # Save token hash
+        conn.execute("""
+            INSERT INTO eval_tokens (token_hash, user_id)
+            VALUES (?, ?)
+        """, (token_hash, user_id))
+
+        conn.commit()
+
+        return {
+    "user_id": user_id,
+    "token": token
+}
+
+    except Exception:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not create evaluation token"
+        )
+
+    finally:
+        conn.close()
 
 
 # HOME

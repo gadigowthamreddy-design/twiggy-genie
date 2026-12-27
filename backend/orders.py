@@ -1,29 +1,90 @@
 
 import sqlite3
 import json
+import hashlib
+
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    Depends
+)
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
 DB_PATH = Path(__file__).resolve().parent / "twiggy.db"
 
+security = HTTPBearer(auto_error=False)
 
+
+# DATABASE CONNECTION
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
+# BEARER TOKEN AUTHENTICATION
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+):
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication token required."
+        )
+
+    token = credentials.credentials
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+
+    conn = get_db()
+
+    try:
+        user = conn.execute("""
+            SELECT user_id
+            FROM eval_tokens
+            WHERE token_hash = ?
+        """, (token_hash,)).fetchone()
+
+        if not user:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid authentication token."
+            )
+
+        return user["user_id"]
+
+    finally:
+        conn.close()
+
+
+# VERIFY USER OWNERSHIP
+def verify_user(requested_user_id, authenticated_user_id):
+    if requested_user_id != authenticated_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot access another user's orders."
+        )
+
+
+# REQUEST MODEL
 class PlaceOrderRequest(BaseModel):
     user_id: str = Field(min_length=1)
     confirmed: bool = False
 
 
+# PLACE ORDER
 @router.post("/place")
-def place_order(request: PlaceOrderRequest):
+def place_order(
+    request: PlaceOrderRequest,
+    authenticated_user_id: str = Depends(get_current_user)
+):
+
+    verify_user(request.user_id, authenticated_user_id)
 
     if not request.confirmed:
         raise HTTPException(
@@ -36,7 +97,7 @@ def place_order(request: PlaceOrderRequest):
     try:
         profile = conn.execute(
             "SELECT * FROM profiles WHERE user_id = ?",
-            (request.user_id,)
+            (authenticated_user_id,)
         ).fetchone()
 
         if not profile:
@@ -47,7 +108,7 @@ def place_order(request: PlaceOrderRequest):
 
         cart = conn.execute(
             "SELECT id FROM carts WHERE user_id = ?",
-            (request.user_id,)
+            (authenticated_user_id,)
         ).fetchone()
 
         if not cart:
@@ -97,14 +158,12 @@ def place_order(request: PlaceOrderRequest):
                 detail="Restaurant is currently closed."
             )
 
-        # Recheck food safety
         from cart import check_food_safety
 
         items = []
         total = 0
 
         for row in rows:
-
             error = check_food_safety(row, profile)
 
             if error:
@@ -124,7 +183,7 @@ def place_order(request: PlaceOrderRequest):
                 "subtotal": subtotal
             })
 
-        # High-value order protection
+        # High-value order confirmation
         if total > 2000 and not request.confirmed:
             raise HTTPException(
                 status_code=400,
@@ -136,7 +195,7 @@ def place_order(request: PlaceOrderRequest):
             (user_id, restaurant_id, items, total, status)
             VALUES (?, ?, ?, ?, ?)
         """, (
-            request.user_id,
+            authenticated_user_id,
             rows[0]["restaurant_id"],
             json.dumps(items),
             total,
@@ -166,15 +225,23 @@ def place_order(request: PlaceOrderRequest):
         conn.close()
 
 
+# TRACK ORDER
 @router.get("/{order_id}")
-def track_order(order_id: int):
+def track_order(
+    order_id: int,
+    authenticated_user_id: str = Depends(get_current_user)
+):
 
     conn = get_db()
 
     try:
         order = conn.execute(
-            "SELECT * FROM orders WHERE id = ?",
-            (order_id,)
+            """
+            SELECT *
+            FROM orders
+            WHERE id = ? AND user_id = ?
+            """,
+            (order_id, authenticated_user_id)
         ).fetchone()
 
         if not order:
