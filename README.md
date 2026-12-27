@@ -2,43 +2,51 @@
 
 **Order food from any AI assistant, over MCP.**
 
-Twiggy Genie is an AI-powered food-ordering project designed to let AI assistants interact with restaurant data, menus, shopping carts, and food orders through structured APIs and Model Context Protocol (MCP) tools.
+Twiggy Genie is an AI-powered food-ordering application that allows AI assistants to interact with restaurant data, menus, shopping carts, and food orders through the Model Context Protocol (MCP).
 
-## 🚀 Project Goal
+## 🚀 Project Features
 
-Build a food-ordering assistant that can:
 - Search restaurants by city and cuisine.
 - Browse restaurant menus.
 - Add dishes to a shopping cart.
-- Check cart details and preview orders.
+- View and clear the cart.
+- Preview orders before confirmation.
+- Require explicit user approval before placing orders.
 - Place and track food orders.
+- Cancel orders.
 - Support dietary preferences and allergen checks.
 
 ## 🛠️ Technology Stack
 
 - Python
 - FastAPI
+- Streamlit
 - SQLite
-- JSON and CSV restaurant datasets
-- Model Context Protocol (MCP) – planned integration
+- Model Context Protocol (MCP)
+- JSON and CSV datasets
 
 ## 📁 Project Structure
 
 ```text
 TWIGGY_GENIE/
 ├── backend/
-│   ├── main.py
-│   ├── database.py
 │   ├── cart.py
-│   ├── profile.py
+│   ├── database.py
+│   ├── main.py
+│   ├── mcp_server.py
 │   ├── orders.py
+│   ├── profile.py
+│   ├── test_mcp.py
 │   └── requirements.txt
 ├── data/
 │   ├── restaurants.json
 │   ├── dishes.json
 │   ├── intents.json
 │   └── README.md
+├── app.py
 ├── inspect_dataset.py
+├── ARCHITECTURE.md
+├── README.md
 └── .gitignore
 ```
 
@@ -57,30 +65,50 @@ cd twiggy-genie
 python -m venv .venv
 ```
 
-### 3. Activate it (Windows PowerShell)
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-### 4. Install dependencies
+### 3. Install dependencies
 
 ```bash
+.venv\Scripts\activate
 pip install -r backend/requirements.txt
+pip install streamlit
 ```
 
-### 5. Start the backend
+### 4. Start the MCP server
 
-```powershell
+Open a terminal:
+
+```bash
 cd backend
-python -m uvicorn main:app --reload --port 8000
+.venv\Scripts\python.exe mcp_server.py
 ```
 
-### 6. Open the API documentation
+### 5. Start the Streamlit application
 
-Visit:
+Open another terminal in the project root:
 
-http://127.0.0.1:8000/docs
+```bash
+.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+## 🔧 MCP Integration
+
+MCP endpoint:
+
+```text
+http://127.0.0.1:8001/mcp
+```
+
+### Implemented MCP Tools
+
+1. `search_restaurants`
+2. `get_menu`
+3. `add_to_cart`
+4. `view_cart`
+5. `clear_cart`
+6. `preview_order`
+7. `place_order`
+8. `track_order`
+9. `cancel_order`
 
 ## 📌 Current Implementation Status
 
@@ -89,18 +117,18 @@ http://127.0.0.1:8000/docs
 - [x] User dietary profiles
 - [x] Cart management
 - [x] Order preview and confirmation
+- [x] Explicit user approval before placing orders
 - [x] Order placement and tracking
 - [x] Order cancellation
 - [x] MCP server integration
 - [x] Nine MCP tools implemented
-- [x] Explicit user approval before placing orders
 - [x] Local end-to-end testing
 
 ## 🔒 Security
 
 - Local database and virtual environments are excluded from Git.
-- API keys and environment files should never be committed.
-- Food allergies and dietary preferences are checked by the backend.
+- API keys, access tokens, and environment files should never be committed.
+- Dietary preferences and food allergies are checked by the backend.
 
 ## 👨‍💻 Author
 
@@ -110,4 +138,4 @@ GitHub: https://github.com/gadigowthamreddy-design
 
 ---
 
-*Twiggy Genie is currently under development.*
+**Twiggy Genie – Food ordering through AI assistants using MCP.**
