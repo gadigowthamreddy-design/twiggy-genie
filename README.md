@@ -85,15 +85,16 @@ http://127.0.0.1:8000/docs
 ## 📌 Current Implementation Status
 
 - [x] FastAPI backend
-- [x] Restaurant search and menu APIs
+- [x] Restaurant search and menu retrieval
 - [x] User dietary profiles
 - [x] Cart management
-- [x] Order placement and tracking endpoint
-- [x] SQLite database and sample restaurant dataset
-- [ ] Required evaluation token endpoint
-- [ ] MCP server and required MCP tools
-- [ ] Live deployment
-- [ ] End-to-end evaluation testing
+- [x] Order preview and confirmation
+- [x] Order placement and tracking
+- [x] Order cancellation
+- [x] MCP server integration
+- [x] Nine MCP tools implemented
+- [x] Explicit user approval before placing orders
+- [x] Local end-to-end testing
 
 ## 🔒 Security
 
