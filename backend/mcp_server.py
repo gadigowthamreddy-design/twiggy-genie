@@ -6,7 +6,7 @@ import uuid
 import time
 import os
 import hmac
-
+from database import initialize_database
 from pathlib import Path
 from pydantic import AnyHttpUrl
 
@@ -32,6 +32,7 @@ def get_db():
 
 
 def prepare_mcp_tables():
+    initialize_database()
     conn = get_db()
 
     try:
