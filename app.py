@@ -58,7 +58,6 @@ def show_full_error(error):
     def inspect_error(err, level=0):
 
         prefix = "  " * level
-
         st.code(prefix + repr(err))
 
         if isinstance(err, BaseExceptionGroup):
@@ -91,6 +90,9 @@ def show_full_error(error):
 # MCP CONNECTION
 # ==========================================
 
+MCP_URL = "https://twiggy-genie-3ht0.onrender.com/mcp"
+
+
 async def mcp_call(tool_name, arguments=None):
 
     token = st.session_state.token.strip()
@@ -106,11 +108,11 @@ async def mcp_call(tool_name, arguments=None):
 
     async with httpx.AsyncClient(
         headers=headers,
-        timeout=30
+        timeout=60
     ) as client:
 
         async with streamable_http_client(
-            url="http://127.0.0.1:8001/mcp",
+            url=MCP_URL,
             http_client=client
         ) as (read_stream, write_stream):
 
@@ -220,15 +222,111 @@ with st.sidebar:
 
     st.divider()
 
-    st.write("MCP Server: 127.0.0.1:8001")
+    # ======================================
+    # FOOD PROFILE FORM
+    # ======================================
 
-    if st.button("Clear Session"):
+    st.header("👤 Food Profile")
+
+    st.write(
+        "Save your delivery and food preferences "
+        "before adding dishes to your cart."
+    )
+
+    with st.form("profile_form"):
+
+        profile_name = st.text_input(
+            "Your Name",
+            placeholder="Enter your name"
+        )
+
+        profile_address = st.text_input(
+            "Delivery Address",
+            placeholder="Enter your delivery address"
+        )
+
+        profile_city = st.text_input(
+            "City",
+            value="Bengaluru"
+        )
+
+        profile_diet = st.selectbox(
+            "Dietary Preference",
+            ["veg", "nonveg", "jain", "eggetarian"]
+        )
+
+        profile_allergens = st.text_input(
+            "Allergens (comma separated)",
+            placeholder="peanut, milk, tree nuts"
+        )
+
+        profile_budget = st.number_input(
+            "Food Budget (₹)",
+            min_value=1.0,
+            value=500.0,
+            step=50.0
+        )
+
+        save_profile_button = st.form_submit_button(
+            "💾 Save Profile",
+            use_container_width=True
+        )
+
+    if save_profile_button:
+
+        if not st.session_state.token:
+            st.error("Please enter your evaluation token first.")
+
+        elif not profile_name.strip():
+            st.error("Please enter your name.")
+
+        elif not profile_address.strip():
+            st.error("Please enter your delivery address.")
+
+        elif not profile_city.strip():
+            st.error("Please enter your city.")
+
+        else:
+
+            try:
+
+                with st.spinner("Saving your food profile..."):
+
+                    result = call_tool(
+                        "save_profile",
+                        {
+                            "name": profile_name.strip(),
+                            "address": profile_address.strip(),
+                            "city": profile_city.strip(),
+                            "diet": profile_diet,
+                            "allergens": profile_allergens,
+                            "budget": profile_budget
+                        }
+                    )
+
+                st.success("✅ Food profile saved successfully!")
+
+                st.json(result)
+
+            except Exception as error:
+
+                show_full_error(error)
+
+    st.divider()
+
+    st.caption("MCP Server: Render (Online)")
+
+    if st.button("Clear Session", use_container_width=True):
 
         for key, value in defaults.items():
             st.session_state[key] = value
 
         st.rerun()
 
+
+# ==========================================
+# TOKEN CHECK
+# ==========================================
 
 if not st.session_state.token:
 
@@ -547,7 +645,7 @@ elif page == "🍽️ Restaurants":
 
                                 st.session_state.cart_data = None
 
-                            except BaseException as error:
+                            except Exception as error:
 
                                 show_full_error(error)
 
@@ -607,10 +705,6 @@ elif page == "🛒 Cart & Order":
                 f"₹{cart.get('total', 0)}"
             )
 
-            # ----------------------------------
-            # NEW: CLEAR CART BUTTON
-            # ----------------------------------
-
             st.divider()
 
             if st.button(
@@ -625,12 +719,10 @@ elif page == "🛒 Cart & Order":
 
                         result = call_tool("clear_cart")
 
-                        # Refresh cart after clearing
                         st.session_state.cart_data = call_tool(
                             "view_cart"
                         )
 
-                        # Remove any previous order preview
                         st.session_state.preview = None
                         st.session_state.confirmation_id = None
 
@@ -655,9 +747,7 @@ elif page == "🛒 Cart & Order":
 
             st.info("Your cart is empty.")
 
-        # ----------------------------------
         # ORDER PREVIEW
-        # ----------------------------------
 
         if items and st.button(
             "📋 Preview Order",
@@ -682,9 +772,7 @@ elif page == "🛒 Cart & Order":
 
                 show_full_error(error)
 
-    # --------------------------------------
     # ORDER CONFIRMATION
-    # --------------------------------------
 
     if st.session_state.preview:
 
