@@ -38,6 +38,7 @@ def get_db():
     return conn
 
 
+
 def prepare_mcp_tables():
     initialize_database()
 
@@ -64,11 +65,40 @@ def prepare_mcp_tables():
             )
         """)
 
+        # Register evaluation token securely from environment variables
+        eval_token = os.getenv("EVAL_TOKEN")
+        eval_user_id = os.getenv("EVAL_USER_ID")
+
+        if eval_token and eval_user_id:
+            token_hash = hashlib.sha256(
+                eval_token.strip().encode("utf-8")
+            ).hexdigest()
+
+            conn.execute("""
+                INSERT OR REPLACE INTO eval_tokens
+                (token_hash, user_id)
+                VALUES (?, ?)
+            """, (
+                token_hash,
+                eval_user_id.strip()
+            ))
+
+            print("Evaluation token registered successfully.")
+
+        else:
+            print(
+                "WARNING: EVAL_TOKEN or EVAL_USER_ID is missing."
+            )
+
         conn.commit()
+
+    except Exception:
+        conn.rollback()
+        traceback.print_exc()
+        raise
 
     finally:
         conn.close()
-
 
 # ==================================================
 # AUTHENTICATION
@@ -79,7 +109,10 @@ class TwiggyTokenVerifier(TokenVerifier):
     async def verify_token(self, token: str) -> AccessToken | None:
 
         if not token:
+            print("AUTH ERROR: Empty token received.", flush=True)
             return None
+
+        token = token.strip()
 
         token_hash = hashlib.sha256(
             token.encode("utf-8")
@@ -97,11 +130,22 @@ class TwiggyTokenVerifier(TokenVerifier):
                 (token_hash,)
             ).fetchone()
 
+        except sqlite3.Error:
+            print("AUTH ERROR: Database lookup failed.", flush=True)
+            traceback.print_exc()
+            return None
+
         finally:
             conn.close()
 
         if not user:
+            print(
+                "AUTH ERROR: Token hash not found in database.",
+                flush=True
+            )
             return None
+
+        print("AUTH SUCCESS: Evaluation token verified.", flush=True)
 
         return AccessToken(
             token=token,
@@ -109,7 +153,6 @@ class TwiggyTokenVerifier(TokenVerifier):
             subject=user["user_id"],
             scopes=["twiggy"]
         )
-
 
 mcp = MCPServer(
     "Twiggy Genie",
@@ -1042,16 +1085,27 @@ def cancel_order(order_id: int) -> dict:
         conn.close()
 
 
+
 # ==================================================
 # START MCP SERVER
 # ==================================================
 
 if __name__ == "__main__":
 
+    print(
+        "Initializing Twiggy Genie database...",
+        flush=True
+    )
+
+    # Create database tables and register evaluation token
     prepare_mcp_tables()
 
-    print("Starting Twiggy Genie MCP server on port 8001...")
+    print(
+        "Starting Twiggy Genie MCP server on port 8001...",
+        flush=True
+    )
 
+    # Start MCP server
     mcp.run(
         transport="streamable-http",
         host="127.0.0.1",
