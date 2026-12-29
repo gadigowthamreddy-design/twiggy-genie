@@ -2,6 +2,7 @@
 import asyncio
 import json
 import traceback
+
 import httpx
 import streamlit as st
 
@@ -50,13 +51,11 @@ for key, value in defaults.items():
 # ==========================================
 
 def show_full_error(error):
-
     st.error(f"Error: {error!r}")
 
     st.subheader("Detailed error")
 
     def inspect_error(err, level=0):
-
         prefix = "  " * level
         st.code(prefix + repr(err))
 
@@ -90,7 +89,8 @@ def show_full_error(error):
 # MCP CONNECTION
 # ==========================================
 
-MCP_URL = "https://twiggy-genie-3ht0.onrender.com/mcp"
+# LOCAL TESTING URL
+MCP_URL = "http://127.0.0.1:8001/mcp"
 
 
 async def mcp_call(tool_name, arguments=None):
@@ -135,7 +135,6 @@ async def mcp_call(tool_name, arguments=None):
                 )
 
                 if is_error:
-
                     messages = [
                         item.text
                         for item in result.content
@@ -163,7 +162,6 @@ async def mcp_call(tool_name, arguments=None):
                 for item in result.content:
 
                     if hasattr(item, "text"):
-
                         try:
                             return json.loads(item.text)
 
@@ -174,7 +172,6 @@ async def mcp_call(tool_name, arguments=None):
 
 
 def call_tool(name, args=None):
-
     return asyncio.run(
         mcp_call(name, args)
     )
@@ -185,7 +182,7 @@ def call_tool(name, args=None):
 # ==========================================
 
 def get_restaurant_id(restaurant):
-    return restaurant.get("id")
+    return str(restaurant.get("id", "")).strip()
 
 
 def get_dishes(menu):
@@ -221,10 +218,6 @@ with st.sidebar:
     st.caption("Enter your evaluation token.")
 
     st.divider()
-
-    # ======================================
-    # FOOD PROFILE FORM
-    # ======================================
 
     st.header("👤 Food Profile")
 
@@ -287,9 +280,7 @@ with st.sidebar:
             st.error("Please enter your city.")
 
         else:
-
             try:
-
                 with st.spinner("Saving your food profile..."):
 
                     result = call_tool(
@@ -305,16 +296,14 @@ with st.sidebar:
                     )
 
                 st.success("✅ Food profile saved successfully!")
-
                 st.json(result)
 
             except Exception as error:
-
                 show_full_error(error)
 
     st.divider()
 
-    st.caption("MCP Server: Render (Online)")
+    st.caption("MCP Server: Local (Port 8001)")
 
     if st.button("Clear Session", use_container_width=True):
 
@@ -431,7 +420,6 @@ if page == "💬 Genie Chat":
             st.rerun()
 
         except Exception as error:
-
             show_full_error(error)
 
 
@@ -477,10 +465,7 @@ elif page == "🍽️ Restaurants":
             )
 
         except Exception as error:
-
             show_full_error(error)
-
-    # RESTAURANT LIST
 
     if st.session_state.restaurants:
 
@@ -535,13 +520,11 @@ elif page == "🍽️ Restaurants":
                                     menu = call_tool(
                                         "get_menu",
                                         {
-                                            "restaurant_id": str(
-                                                restaurant_id
-                                            )
+                                            "restaurant_id": restaurant_id
                                         }
                                     )
 
-                                st.session_state.selected_restaurant = str(
+                                st.session_state.selected_restaurant = (
                                     restaurant_id
                                 )
 
@@ -550,7 +533,6 @@ elif page == "🍽️ Restaurants":
                                 st.rerun()
 
                             except Exception as error:
-
                                 show_full_error(error)
 
     else:
@@ -619,13 +601,14 @@ elif page == "🍽️ Restaurants":
 
                         dish_id = (
                             dish.get("id")
-                            or dish.get("dish_id")
+                            if dish.get("id") is not None
+                            else dish.get("dish_id")
                         )
 
                         if st.button(
                             "➕ Add to Cart",
                             key=f"add_{dish_id}_{index}",
-                            disabled=not dish_id
+                            disabled=dish_id is None
                         ):
 
                             try:
@@ -646,7 +629,6 @@ elif page == "🍽️ Restaurants":
                                 st.session_state.cart_data = None
 
                             except Exception as error:
-
                                 show_full_error(error)
 
 
@@ -672,7 +654,6 @@ elif page == "🛒 Cart & Order":
                 )
 
         except Exception as error:
-
             show_full_error(error)
 
     cart = st.session_state.cart_data
@@ -740,7 +721,6 @@ elif page == "🛒 Cart & Order":
                     st.rerun()
 
                 except Exception as error:
-
                     show_full_error(error)
 
         else:
@@ -769,7 +749,6 @@ elif page == "🛒 Cart & Order":
                 st.rerun()
 
             except Exception as error:
-
                 show_full_error(error)
 
     # ORDER CONFIRMATION
@@ -828,7 +807,6 @@ elif page == "🛒 Cart & Order":
                     )
 
             except Exception as error:
-
                 show_full_error(error)
 
 
@@ -869,7 +847,6 @@ elif page == "📦 Track Order":
             st.json(result)
 
         except Exception as error:
-
             show_full_error(error)
 
     st.divider()
@@ -892,7 +869,6 @@ elif page == "📦 Track Order":
             st.json(result)
 
         except Exception as error:
-
             show_full_error(error)
 
 

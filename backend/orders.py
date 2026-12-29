@@ -1,100 +1,59 @@
 
 import sqlite3
 import json
-import hashlib
-
 from pathlib import Path
 
-from fastapi import (
-    APIRouter,
-    HTTPException,
-    Depends
-)
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Depends
+from pydantic import BaseModel
+
+from auth import get_current_user
+from cart import check_food_safety
+
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
 DB_PATH = Path(__file__).resolve().parent / "twiggy.db"
 
-security = HTTPBearer(auto_error=False)
 
-
-# DATABASE CONNECTION
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
-# BEARER TOKEN AUTHENTICATION
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security)
-):
-    if credentials is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication token required."
-        )
-
-    token = credentials.credentials
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-
-    conn = get_db()
-
-    try:
-        user = conn.execute("""
-            SELECT user_id
-            FROM eval_tokens
-            WHERE token_hash = ?
-        """, (token_hash,)).fetchone()
-
-        if not user:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid authentication token."
-            )
-
-        return user["user_id"]
-
-    finally:
-        conn.close()
+class PlaceOrderRequest(BaseModel):
+    user_id: str
+    confirmed: bool = False
 
 
-# VERIFY USER OWNERSHIP
 def verify_user(requested_user_id, authenticated_user_id):
     if requested_user_id != authenticated_user_id:
         raise HTTPException(
             status_code=403,
-            detail="You cannot access another user's orders."
+            detail="You can only access your own orders."
         )
 
 
-# REQUEST MODEL
-class PlaceOrderRequest(BaseModel):
-    user_id: str = Field(min_length=1)
-    confirmed: bool = False
-
-
-# PLACE ORDER
 @router.post("/place")
 def place_order(
     request: PlaceOrderRequest,
     authenticated_user_id: str = Depends(get_current_user)
 ):
-
     verify_user(request.user_id, authenticated_user_id)
 
     if not request.confirmed:
         raise HTTPException(
             status_code=400,
-            detail="Please explicitly confirm your order."
+            detail="Please confirm your order before placing it."
         )
 
     conn = get_db()
 
     try:
+        conn.execute("BEGIN IMMEDIATE")
+
         profile = conn.execute(
             "SELECT * FROM profiles WHERE user_id = ?",
             (authenticated_user_id,)
@@ -103,7 +62,7 @@ def place_order(
         if not profile:
             raise HTTPException(
                 status_code=404,
-                detail="User profile not found."
+                detail="Please create your food profile first."
             )
 
         cart = conn.execute(
@@ -117,94 +76,97 @@ def place_order(
                 detail="Your cart is empty."
             )
 
-        rows = conn.execute("""
+        items = conn.execute(
+            """
             SELECT
-                d.id AS dish_id,
+                ci.dish_id,
+                ci.quantity,
                 d.name,
+                d.price,
+                d.restaurant_id,
                 d.veg_type,
                 d.jain_friendly,
                 d.allergens,
-                d.price,
-                d.prep_minutes,
-                d.restaurant_id,
                 r.name AS restaurant_name,
-                r.is_open,
-                ci.quantity
+                r.is_open
             FROM cart_items ci
             JOIN dishes d ON d.id = ci.dish_id
             JOIN restaurants r ON r.id = d.restaurant_id
             WHERE ci.cart_id = ?
-        """, (cart["id"],)).fetchall()
+            """,
+            (cart["id"],)
+        ).fetchall()
 
-        if not rows:
+        if not items:
             raise HTTPException(
                 status_code=400,
                 detail="Your cart is empty."
             )
 
         restaurant_ids = {
-            row["restaurant_id"] for row in rows
+            item["restaurant_id"] for item in items
         }
 
-        if len(restaurant_ids) > 1:
+        if len(restaurant_ids) != 1:
             raise HTTPException(
                 status_code=400,
                 detail="Please order from one restaurant at a time."
             )
 
-        if not rows[0]["is_open"]:
+        if not items[0]["is_open"]:
             raise HTTPException(
                 status_code=400,
                 detail="Restaurant is currently closed."
             )
 
-        from cart import check_food_safety
-
-        items = []
         total = 0
+        order_items = []
 
-        for row in rows:
-            error = check_food_safety(row, profile)
+        for dish in items:
+            safe, message = check_food_safety(profile, dish)
 
-            if error:
+            if not safe:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"{row['name']}: {error}"
+                    detail=f"{dish['name']}: {message}"
                 )
 
-            subtotal = row["price"] * row["quantity"]
+            subtotal = float(dish["price"]) * dish["quantity"]
             total += subtotal
 
-            items.append({
-                "dish_id": row["dish_id"],
-                "name": row["name"],
-                "quantity": row["quantity"],
-                "price": row["price"],
-                "subtotal": subtotal
+            order_items.append({
+                "dish_id": dish["dish_id"],
+                "name": dish["name"],
+                "quantity": dish["quantity"],
+                "price": dish["price"],
+                "subtotal": round(subtotal, 2)
             })
 
-        # High-value order confirmation
-        if total > 2000 and not request.confirmed:
+        total = round(total, 2)
+
+        if total > float(profile["budget"]):
             raise HTTPException(
                 status_code=400,
-                detail="Explicit confirmation required for orders above Rs. 2000."
+                detail="Order total exceeds your saved food budget."
             )
 
-        cursor = conn.execute("""
+        cursor = conn.execute(
+            """
             INSERT INTO orders
             (user_id, restaurant_id, items, total, status)
             VALUES (?, ?, ?, ?, ?)
-        """, (
-            authenticated_user_id,
-            rows[0]["restaurant_id"],
-            json.dumps(items),
-            total,
-            "PLACED"
-        ))
+            """,
+            (
+                authenticated_user_id,
+                items[0]["restaurant_id"],
+                json.dumps(order_items),
+                total,
+                "PLACED"
+            )
+        )
 
         order_id = cursor.lastrowid
 
-        # Clear cart after successful order
         conn.execute(
             "DELETE FROM cart_items WHERE cart_id = ?",
             (cart["id"],)
@@ -213,25 +175,33 @@ def place_order(
         conn.commit()
 
         return {
-            "message": "Order placed successfully!",
+            "message": "Order placed successfully.",
             "order_id": order_id,
-            "restaurant": rows[0]["restaurant_name"],
-            "items": items,
-            "total": round(total, 2),
-            "status": "PLACED"
+            "status": "PLACED",
+            "total": total,
+            "items": order_items
         }
+
+    except HTTPException:
+        conn.rollback()
+        raise
+
+    except sqlite3.Error as error:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to place your order."
+        ) from error
 
     finally:
         conn.close()
 
 
-# TRACK ORDER
 @router.get("/{order_id}")
 def track_order(
     order_id: int,
     authenticated_user_id: str = Depends(get_current_user)
 ):
-
     conn = get_db()
 
     try:
@@ -251,9 +221,24 @@ def track_order(
             )
 
         result = dict(order)
-        result["items"] = json.loads(result["items"])
+
+        try:
+            result["items"] = json.loads(
+                result["items"] or "[]"
+            )
+        except (json.JSONDecodeError, TypeError):
+            result["items"] = []
 
         return result
+
+    except HTTPException:
+        raise
+
+    except sqlite3.Error as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve order."
+        ) from error
 
     finally:
         conn.close()

@@ -1,144 +1,125 @@
 
 import sqlite3
 import json
-import hashlib
-
 from pathlib import Path
 
-from fastapi import (
-    APIRouter,
-    HTTPException,
-    Depends
-)
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
+
+from auth import get_current_user
+
 
 router = APIRouter(prefix="/cart", tags=["Cart"])
 
 DB_PATH = Path(__file__).resolve().parent / "twiggy.db"
 
-security = HTTPBearer(auto_error=False)
 
-
-# DATABASE CONNECTION
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
-# BEARER TOKEN AUTHENTICATION
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security)
-):
-    if credentials is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication token required."
-        )
-
-    token = credentials.credentials
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
-
-    conn = get_db()
-
-    try:
-        # Find user associated with token
-        user = conn.execute("""
-            SELECT user_id
-            FROM eval_tokens
-            WHERE token_hash = ?
-        """, (token_hash,)).fetchone()
-
-        if not user:
-            raise HTTPException(
-                status_code=401,
-                detail="Invalid authentication token."
-            )
-
-        return user["user_id"]
-
-    finally:
-        conn.close()
-
-
-# VERIFY USER OWNERSHIP
-def verify_user(requested_user_id, authenticated_user_id):
-
-    if requested_user_id != authenticated_user_id:
-        raise HTTPException(
-            status_code=403,
-            detail="You cannot access another user's cart."
-        )
-
-
-# REQUEST MODELS
 class CartItem(BaseModel):
-    user_id: str = Field(min_length=1)
-    dish_id: str
+    user_id: str
+    dish_id: int
     quantity: int = Field(default=1, ge=1, le=20)
 
 
 class PreviewRequest(BaseModel):
-    user_id: str = Field(min_length=1)
+    user_id: str
 
 
-# NORMALIZE ALLERGEN NAMES
-def normalize_allergen(name):
-    name = name.strip().lower()
-
-    if name == "peanuts":
-        return "peanut"
-
-    return name
+def verify_user(requested_user_id, authenticated_user_id):
+    if requested_user_id != authenticated_user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="You can only access your own cart."
+        )
 
 
-# FOOD SAFETY CHECK
-def check_food_safety(dish, profile):
+def normalize_allergen(allergen):
+    value = str(allergen).strip().lower()
 
-    diet = profile["diet"].lower()
-
-    if diet == "veg" and dish["veg_type"] != "veg":
-        return "This dish is not suitable for vegetarian users."
-
-    if diet == "jain" and not dish["jain_friendly"]:
-        return "This dish is not Jain-friendly."
-
-    if diet == "eggetarian" and dish["veg_type"] == "nonveg":
-        return "Non-vegetarian dishes are not allowed for eggetarian users."
-
-    user_allergens = json.loads(profile["allergens"] or "[]")
-    dish_allergens = json.loads(dish["allergens"] or "[]")
-
-    user_allergens = {
-        normalize_allergen(a) for a in user_allergens
+    aliases = {
+        "peanuts": "peanut",
+        "groundnuts": "peanut",
+        "tree nuts": "tree nut",
+        "milk products": "milk"
     }
 
-    dish_allergens = {
-        normalize_allergen(a) for a in dish_allergens
-    }
-
-    matched = user_allergens.intersection(dish_allergens)
-
-    if matched:
-        return "Allergy warning! Dish contains: " + ", ".join(sorted(matched))
-
-    return None
+    return aliases.get(value, value)
 
 
-# ADD ITEM TO CART
+def parse_allergens(value):
+    if not value:
+        return []
+
+    try:
+        parsed = json.loads(value)
+        if isinstance(parsed, list):
+            return [
+                normalize_allergen(item)
+                for item in parsed
+            ]
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    return [
+        normalize_allergen(item)
+        for item in str(value).split(",")
+        if item.strip()
+    ]
+
+
+def check_food_safety(profile, dish):
+    diet = str(profile["diet"]).strip().lower()
+    dish_type = str(dish["veg_type"] or "").strip().lower()
+
+    if diet == "veg":
+        if dish_type not in ("veg", "vegetarian"):
+            return False, "This dish is not suitable for a vegetarian."
+
+    elif diet == "jain":
+        if not bool(dish["jain_friendly"]):
+            return False, "This dish is not marked as Jain-friendly."
+
+    elif diet == "eggetarian":
+        if dish_type not in (
+            "veg", "vegetarian", "egg", "eggetarian"
+        ):
+            return False, "This dish is not suitable for an eggetarian."
+
+    elif diet != "nonveg":
+        return False, "Invalid diet preference in profile."
+
+    user_allergens = set(parse_allergens(profile["allergens"]))
+    dish_allergens = set(parse_allergens(dish["allergens"]))
+
+    conflicts = user_allergens.intersection(dish_allergens)
+
+    if conflicts:
+        return False, (
+            "Allergen warning: " + ", ".join(sorted(conflicts))
+        )
+
+    return True, "Dish is suitable."
+
+
 @router.post("/add")
 def add_to_cart(
     item: CartItem,
     authenticated_user_id: str = Depends(get_current_user)
 ):
-
     verify_user(item.user_id, authenticated_user_id)
 
     conn = get_db()
 
     try:
+        conn.execute("BEGIN IMMEDIATE")
+
         profile = conn.execute(
             "SELECT * FROM profiles WHERE user_id = ?",
             (authenticated_user_id,)
@@ -147,11 +128,16 @@ def add_to_cart(
         if not profile:
             raise HTTPException(
                 status_code=404,
-                detail="Please create your profile before adding food."
+                detail="Please create your food profile first."
             )
 
         dish = conn.execute(
-            "SELECT * FROM dishes WHERE id = ?",
+            """
+            SELECT d.*, r.is_open
+            FROM dishes d
+            JOIN restaurants r ON r.id = d.restaurant_id
+            WHERE d.id = ?
+            """,
             (item.dish_id,)
         ).fetchone()
 
@@ -161,10 +147,16 @@ def add_to_cart(
                 detail="Dish not found."
             )
 
-        error = check_food_safety(dish, profile)
+        if not dish["is_open"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Restaurant is currently closed."
+            )
 
-        if error:
-            raise HTTPException(status_code=400, detail=error)
+        safe, message = check_food_safety(profile, dish)
+
+        if not safe:
+            raise HTTPException(status_code=400, detail=message)
 
         cart = conn.execute(
             "SELECT id FROM carts WHERE user_id = ?",
@@ -180,53 +172,89 @@ def add_to_cart(
         else:
             cart_id = cart["id"]
 
-        existing = conn.execute("""
-            SELECT id, quantity
+        existing_items = conn.execute(
+            """
+            SELECT d.restaurant_id
+            FROM cart_items ci
+            JOIN dishes d ON d.id = ci.dish_id
+            WHERE ci.cart_id = ?
+            """,
+            (cart_id,)
+        ).fetchall()
+
+        for existing in existing_items:
+            if existing["restaurant_id"] != dish["restaurant_id"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Please order from one restaurant at a time. "
+                        "Clear your cart first."
+                    )
+                )
+
+        existing_item = conn.execute(
+            """
+            SELECT quantity
             FROM cart_items
             WHERE cart_id = ? AND dish_id = ?
-        """, (cart_id, item.dish_id)).fetchone()
+            """,
+            (cart_id, item.dish_id)
+        ).fetchone()
 
-        if existing:
-            new_quantity = existing["quantity"] + item.quantity
+        if existing_item:
+            new_quantity = existing_item["quantity"] + item.quantity
 
             if new_quantity > 20:
                 raise HTTPException(
                     status_code=400,
-                    detail="Maximum quantity allowed is 20."
+                    detail="Maximum quantity per dish is 20."
                 )
 
-            conn.execute("""
+            conn.execute(
+                """
                 UPDATE cart_items
                 SET quantity = ?
-                WHERE id = ?
-            """, (new_quantity, existing["id"]))
-
+                WHERE cart_id = ? AND dish_id = ?
+                """,
+                (new_quantity, cart_id, item.dish_id)
+            )
         else:
-            conn.execute("""
-                INSERT INTO cart_items
-                (cart_id, dish_id, quantity)
+            conn.execute(
+                """
+                INSERT INTO cart_items (cart_id, dish_id, quantity)
                 VALUES (?, ?, ?)
-            """, (cart_id, item.dish_id, item.quantity))
+                """,
+                (cart_id, item.dish_id, item.quantity)
+            )
 
         conn.commit()
 
         return {
-            "message": "Item added safely to cart",
+            "message": "Item added to cart successfully.",
             "dish_id": item.dish_id,
-            "quantity": item.quantity
+            "quantity_added": item.quantity
         }
+
+    except HTTPException:
+        conn.rollback()
+        raise
+
+    except sqlite3.Error as error:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to add item to cart."
+        ) from error
 
     finally:
         conn.close()
 
 
-# VIEW CART
 @router.get("/{user_id}")
 def view_cart(
     user_id: str,
     authenticated_user_id: str = Depends(get_current_user)
 ):
-
     verify_user(user_id, authenticated_user_id)
 
     conn = get_db()
@@ -240,37 +268,83 @@ def view_cart(
         if not cart:
             return {"items": [], "total": 0}
 
-        rows = conn.execute("""
+        items = conn.execute(
+            """
             SELECT
-                d.id,
+                ci.dish_id,
                 d.name,
                 d.price,
                 ci.quantity,
+                d.restaurant_id,
                 (d.price * ci.quantity) AS subtotal
             FROM cart_items ci
             JOIN dishes d ON d.id = ci.dish_id
             WHERE ci.cart_id = ?
-        """, (cart["id"],)).fetchall()
+            """,
+            (cart["id"],)
+        ).fetchall()
 
-        items = [dict(row) for row in rows]
-        total = sum(row["subtotal"] for row in items)
+        result = [dict(row) for row in items]
+        total = sum(float(row["subtotal"]) for row in result)
 
         return {
-            "items": items,
+            "items": result,
             "total": round(total, 2)
         }
+
+    except sqlite3.Error as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve cart."
+        ) from error
 
     finally:
         conn.close()
 
 
-# PREVIEW ORDER
+@router.delete("/{user_id}")
+def clear_cart(
+    user_id: str,
+    authenticated_user_id: str = Depends(get_current_user)
+):
+    verify_user(user_id, authenticated_user_id)
+
+    conn = get_db()
+
+    try:
+        cart = conn.execute(
+            "SELECT id FROM carts WHERE user_id = ?",
+            (authenticated_user_id,)
+        ).fetchone()
+
+        if not cart:
+            return {"message": "Cart is already empty."}
+
+        conn.execute(
+            "DELETE FROM cart_items WHERE cart_id = ?",
+            (cart["id"],)
+        )
+
+        conn.commit()
+
+        return {"message": "Cart cleared successfully."}
+
+    except sqlite3.Error as error:
+        conn.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to clear cart."
+        ) from error
+
+    finally:
+        conn.close()
+
+
 @router.post("/preview")
 def preview_order(
     request: PreviewRequest,
     authenticated_user_id: str = Depends(get_current_user)
 ):
-
     verify_user(request.user_id, authenticated_user_id)
 
     conn = get_db()
@@ -284,7 +358,7 @@ def preview_order(
         if not profile:
             raise HTTPException(
                 status_code=404,
-                detail="User profile not found."
+                detail="Please create your food profile first."
             )
 
         cart = conn.execute(
@@ -298,100 +372,106 @@ def preview_order(
                 detail="Your cart is empty."
             )
 
-        rows = conn.execute("""
+        items = conn.execute(
+            """
             SELECT
-                d.id AS dish_id,
-                d.name AS dish_name,
+                ci.dish_id,
+                ci.quantity,
+                d.name,
+                d.price,
+                d.restaurant_id,
                 d.veg_type,
                 d.jain_friendly,
                 d.allergens,
-                d.price,
                 d.prep_minutes,
-                d.restaurant_id,
                 r.name AS restaurant_name,
-                r.city AS restaurant_city,
-                r.is_open,
-                ci.quantity
+                r.is_open
             FROM cart_items ci
             JOIN dishes d ON d.id = ci.dish_id
             JOIN restaurants r ON r.id = d.restaurant_id
             WHERE ci.cart_id = ?
-        """, (cart["id"],)).fetchall()
+            """,
+            (cart["id"],)
+        ).fetchall()
 
-        if not rows:
+        if not items:
             raise HTTPException(
                 status_code=400,
                 detail="Your cart is empty."
             )
 
         restaurant_ids = {
-            row["restaurant_id"] for row in rows
+            row["restaurant_id"] for row in items
         }
 
         if len(restaurant_ids) > 1:
             raise HTTPException(
                 status_code=400,
-                detail="Please order from one restaurant at a time."
+                detail="Your cart contains items from multiple restaurants."
             )
 
-        if not rows[0]["is_open"]:
+        restaurant = items[0]["restaurant_name"]
+
+        if not items[0]["is_open"]:
             raise HTTPException(
                 status_code=400,
                 detail="Restaurant is currently closed."
             )
 
-        items = []
         total = 0
-        preparation_times = []
+        prep_minutes = 0
+        result_items = []
 
-        for row in rows:
-            error = check_food_safety(row, profile)
+        for dish in items:
+            safe, message = check_food_safety(profile, dish)
 
-            if error:
+            if not safe:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"{row['dish_name']}: {error}"
+                    detail=f"{dish['name']}: {message}"
                 )
 
-            subtotal = row["price"] * row["quantity"]
+            subtotal = float(dish["price"]) * dish["quantity"]
             total += subtotal
 
-            if row["prep_minutes"] is not None:
-                preparation_times.append(row["prep_minutes"])
+            if dish["prep_minutes"] is not None:
+                prep_minutes = max(
+                    prep_minutes,
+                    int(dish["prep_minutes"])
+                )
 
-            items.append({
-                "dish_id": row["dish_id"],
-                "name": row["dish_name"],
-                "quantity": row["quantity"],
-                "unit_price": round(row["price"], 2),
+            result_items.append({
+                "dish_id": dish["dish_id"],
+                "name": dish["name"],
+                "quantity": dish["quantity"],
+                "price": dish["price"],
                 "subtotal": round(subtotal, 2)
             })
 
-        prep_minutes = (
-            max(preparation_times)
-            if preparation_times else None
-        )
+        if total > float(profile["budget"]):
+            raise HTTPException(
+                status_code=400,
+                detail="Order total exceeds your saved food budget."
+            )
 
         return {
-            "status": "PREVIEW",
-            "user_id": authenticated_user_id,
-            "restaurant": rows[0]["restaurant_name"],
-            "city": rows[0]["restaurant_city"],
-            "items": items,
-            "total_items": sum(
-                item["quantity"] for item in items
-            ),
-            "subtotal": round(total, 2),
+            "restaurant": restaurant,
+            "items": result_items,
             "total": round(total, 2),
-            "estimated_preparation_minutes": prep_minutes,
-            "delivery_eta": None,
+            "budget": profile["budget"],
+            "prep_minutes": prep_minutes,
             "high_value_confirmation_required": total > 2000,
-            "message": (
-                "Order exceeds Rs. 2000. Explicit confirmation is required."
-                if total > 2000
-                else "Please review your order before confirming."
-            )
+            "message": "Review your order before placing it."
         }
+
+    except HTTPException:
+        raise
+
+    except sqlite3.Error as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to preview order."
+        ) from error
 
     finally:
         conn.close()

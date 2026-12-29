@@ -1,3 +1,4 @@
+
 import sqlite3
 import json
 import secrets
@@ -10,6 +11,7 @@ from typing import Optional, Literal
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from database import initialize_database
 from cart import router as cart_router
 from profile import router as profile_router
 from orders import router as orders_router
@@ -24,44 +26,20 @@ app = FastAPI(
 DB_PATH = Path(__file__).resolve().parent / "twiggy.db"
 
 
-# DATABASE CONNECTION
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
-# EVALUATION PROFILE MODEL
-class EvalProfile(BaseModel):
-    diet: Literal["veg", "jain", "eggetarian", "nonveg"]
-    allergens: list[str] = Field(default_factory=list)
-    city: str = Field(min_length=1)
-    budget: float = Field(default=500, gt=0)
-
-
-# REGISTER ROUTERS
-app.include_router(cart_router)
-app.include_router(profile_router)
-app.include_router(orders_router)
-
-
-# CREATE EVALUATION TOKEN
-@app.post("/api/eval/token")
-def create_eval_token(profile: EvalProfile):
-
-    user_id = "eval_" + uuid.uuid4().hex
-
-    # Generate secure token
-    token = secrets.token_urlsafe(32)
-
-    # Hash token before storing
-    token_hash = hashlib.sha256(token.encode()).hexdigest()
+@app.on_event("startup")
+def startup():
+    initialize_database()
 
     conn = get_db()
-
     try:
-        # Create token table
         conn.execute("""
             CREATE TABLE IF NOT EXISTS eval_tokens (
                 token_hash TEXT PRIMARY KEY,
@@ -69,8 +47,34 @@ def create_eval_token(profile: EvalProfile):
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        conn.commit()
+    finally:
+        conn.close()
 
-        # Create new evaluation user
+
+class EvalProfile(BaseModel):
+    diet: Literal["veg", "jain", "eggetarian", "nonveg"]
+    allergens: list[str] = Field(default_factory=list)
+    city: str = Field(min_length=1)
+    budget: float = Field(default=500, gt=0)
+
+
+app.include_router(cart_router)
+app.include_router(profile_router)
+app.include_router(orders_router)
+
+
+@app.post("/api/eval/token")
+def create_eval_token(profile: EvalProfile):
+    user_id = "eval_" + uuid.uuid4().hex
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    conn = get_db()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
         conn.execute("""
             INSERT INTO profiles
             (user_id, name, address, city, diet, allergens, budget)
@@ -85,7 +89,6 @@ def create_eval_token(profile: EvalProfile):
             profile.budget
         ))
 
-        # Save token hash
         conn.execute("""
             INSERT INTO eval_tokens (token_hash, user_id)
             VALUES (?, ?)
@@ -94,22 +97,21 @@ def create_eval_token(profile: EvalProfile):
         conn.commit()
 
         return {
-    "user_id": user_id,
-    "token": token
-}
+            "user_id": user_id,
+            "token": token
+        }
 
-    except Exception:
+    except sqlite3.Error as error:
         conn.rollback()
         raise HTTPException(
             status_code=500,
             detail="Could not create evaluation token"
-        )
+        ) from error
 
     finally:
         conn.close()
 
 
-# HOME
 @app.get("/")
 def home():
     return {
@@ -118,13 +120,11 @@ def home():
     }
 
 
-# HEALTH CHECK
 @app.get("/health")
 def health():
     return {"status": "healthy"}
 
 
-# SEARCH RESTAURANTS
 @app.get("/restaurants")
 def search_restaurants(
     city: Optional[str] = None,
@@ -152,7 +152,7 @@ def search_restaurants(
             params.append(min_rating)
 
         if max_price is not None:
-            query += " AND price_band <= ?"
+            query += " AND CAST(price_band AS REAL) <= ?"
             params.append(max_price)
 
         if veg_only:
@@ -160,7 +160,7 @@ def search_restaurants(
                 AND EXISTS (
                     SELECT 1 FROM dishes
                     WHERE dishes.restaurant_id = restaurants.id
-                    AND dishes.veg_type = 'veg'
+                    AND LOWER(dishes.veg_type) = 'veg'
                 )
             """
 
@@ -177,10 +177,8 @@ def search_restaurants(
         conn.close()
 
 
-# GET RESTAURANT MENU
 @app.get("/restaurants/{restaurant_id}/menu")
-def get_menu(restaurant_id: str):
-
+def get_menu(restaurant_id: int):
     conn = get_db()
 
     try:
@@ -204,7 +202,14 @@ def get_menu(restaurant_id: str):
 
         for dish in dishes:
             item = dict(dish)
-            item["allergens"] = json.loads(item["allergens"])
+
+            try:
+                item["allergens"] = json.loads(
+                    item["allergens"] or "[]"
+                )
+            except (json.JSONDecodeError, TypeError):
+                item["allergens"] = []
+
             item["jain_friendly"] = bool(item["jain_friendly"])
             menu.append(item)
 

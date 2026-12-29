@@ -1,14 +1,16 @@
 
-import traceback
 import sqlite3
 import json
 import uuid
 import time
 import os
-import hmac
-from database import initialize_database
+import hashlib
+import traceback
+
 from pathlib import Path
 from pydantic import AnyHttpUrl
+
+from database import initialize_database
 
 from mcp.server import MCPServer
 from mcp.server.auth.provider import AccessToken, TokenVerifier
@@ -16,62 +18,95 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.auth.middleware.auth_context import get_access_token
 
 
-# --------------------------------------------------
-# DATABASE
-# --------------------------------------------------
+# ==================================================
+# DATABASE CONFIGURATION
+# ==================================================
 
 DB_PATH = Path(__file__).resolve().parent / "twiggy.db"
-RESOURCE_URL = "http://127.0.0.1:8001/mcp"
+
+RESOURCE_URL = os.getenv(
+    "MCP_RESOURCE_URL",
+    "http://127.0.0.1:8001/mcp"
+)
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
 def prepare_mcp_tables():
     initialize_database()
+
     conn = get_db()
 
     try:
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS eval_tokens (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS order_confirmations (
                 confirmation_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
-                restaurant_id TEXT NOT NULL,
-                items TEXT NOT NULL,
-                total REAL NOT NULL,
-                expires_at INTEGER NOT NULL,
-                used INTEGER NOT NULL DEFAULT 0
+                restaurant_id TEXT,
+                items TEXT,
+                total REAL,
+                expires_at REAL NOT NULL,
+                used INTEGER DEFAULT 0
             )
         """)
+
         conn.commit()
+
     finally:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # AUTHENTICATION
-# --------------------------------------------------
+# ==================================================
 
 class TwiggyTokenVerifier(TokenVerifier):
 
     async def verify_token(self, token: str) -> AccessToken | None:
 
-        expected_token = os.getenv("EVALUATION_TOKEN", "")
-
-        if not expected_token:
+        if not token:
             return None
 
-        if not hmac.compare_digest(token, expected_token):
+        token_hash = hashlib.sha256(
+            token.encode("utf-8")
+        ).hexdigest()
+
+        conn = get_db()
+
+        try:
+            user = conn.execute(
+                """
+                SELECT user_id
+                FROM eval_tokens
+                WHERE token_hash = ?
+                """,
+                (token_hash,)
+            ).fetchone()
+
+        finally:
+            conn.close()
+
+        if not user:
             return None
 
         return AccessToken(
             token=token,
-            client_id="twiggy-test-user",
-            subject="twiggy-test-user",
+            client_id=user["user_id"],
+            subject=user["user_id"],
             scopes=["twiggy"]
         )
 
@@ -93,14 +128,71 @@ def current_user_id():
     access_token = get_access_token()
 
     if access_token is None:
-        raise PermissionError("Authentication required")
+        raise PermissionError("Authentication required.")
 
-    return access_token.subject or access_token.client_id
+    user_id = access_token.subject or access_token.client_id
+
+    if not user_id:
+        raise PermissionError("Invalid user authentication.")
+
+    return user_id
 
 
-# --------------------------------------------------
+# ==================================================
+# ALLERGEN NORMALIZATION
+# ==================================================
+
+def normalize_allergen(item):
+
+    item = str(item).strip().lower()
+
+    aliases = {
+        "peanuts": "peanut",
+        "groundnuts": "peanut",
+        "tree nuts": "tree_nut",
+        "tree nut": "tree_nut",
+        "tree_nuts": "tree_nut",
+        "milk products": "milk"
+    }
+
+    return aliases.get(item, item)
+
+
+def parse_allergens(value):
+
+    if not value:
+        return []
+
+    if isinstance(value, list):
+        return [
+            normalize_allergen(item)
+            for item in value
+            if str(item).strip()
+        ]
+
+    try:
+        parsed = json.loads(value)
+
+        if isinstance(parsed, list):
+            return [
+                normalize_allergen(item)
+                for item in parsed
+                if str(item).strip()
+            ]
+
+    except (TypeError, json.JSONDecodeError):
+        pass
+
+    return [
+        normalize_allergen(item)
+        for item in str(value).split(",")
+        if item.strip()
+    ]
+
+
+# ==================================================
 # FOOD SAFETY
-# --------------------------------------------------
+# ==================================================
 
 def check_dish_safety(dish, profile):
 
@@ -109,44 +201,26 @@ def check_dish_safety(dish, profile):
 
     if diet == "veg":
         if veg_type != "veg":
-            return False, "Only vegetarian dishes are allowed"
+            return False, "Only vegetarian dishes are allowed."
 
     elif diet == "jain":
+
         if veg_type != "veg":
-            return False, "Jain profile requires vegetarian dishes"
+            return False, "Jain profile requires vegetarian dishes."
 
         if not dish["jain_friendly"]:
-            return False, "This dish is not Jain-friendly"
+            return False, "This dish is not Jain-friendly."
 
     elif diet == "eggetarian":
+
         if veg_type == "nonveg":
-            return False, "Non-vegetarian dishes are not allowed"
+            return False, "Non-vegetarian dishes are not allowed."
 
     elif diet != "nonveg":
-        return False, "Unknown dietary preference"
+        return False, "Unknown dietary preference."
 
-    dish_allergens = json.loads(dish["allergens"] or "[]")
-    user_allergens = json.loads(profile["allergens"] or "[]")
-
-    def normalize_allergen(item):
-        item = str(item).strip().lower()
-
-        aliases = {
-            "peanuts": "peanut",
-            "tree nuts": "tree_nut",
-            "tree nut": "tree_nut",
-            "tree_nuts": "tree_nut"
-        }
-
-        return aliases.get(item, item)
-
-    dish_allergens = {
-        normalize_allergen(item) for item in dish_allergens
-    }
-
-    user_allergens = {
-        normalize_allergen(item) for item in user_allergens
-    }
+    dish_allergens = set(parse_allergens(dish["allergens"]))
+    user_allergens = set(parse_allergens(profile["allergens"]))
 
     common = dish_allergens.intersection(user_allergens)
 
@@ -156,6 +230,10 @@ def check_dish_safety(dish, profile):
     return True, "Safe"
 
 
+# ==================================================
+# GET USER PROFILE
+# ==================================================
+
 def get_profile(conn, user_id):
 
     profile = conn.execute(
@@ -164,14 +242,98 @@ def get_profile(conn, user_id):
     ).fetchone()
 
     if not profile:
-        raise ValueError("User profile not found")
+        raise ValueError(
+            "User profile not found. Please save your food profile first."
+        )
 
     return profile
 
 
-# --------------------------------------------------
+# ==================================================
+# SAVE USER PROFILE
+# ==================================================
+
+@mcp.tool()
+def save_profile(
+    name: str,
+    address: str,
+    city: str,
+    diet: str = "veg",
+    allergens: str = "",
+    budget: float = 500
+) -> dict:
+
+    """Save the authenticated user's food profile."""
+
+    user_id = current_user_id()
+
+    name = name.strip()
+    address = address.strip()
+    city = city.strip()
+    diet = diet.strip().lower()
+
+    if not name or not address or not city:
+        raise ValueError("Name, address and city are required.")
+
+    if diet not in ["veg", "nonveg", "jain", "eggetarian"]:
+        raise ValueError("Invalid dietary preference.")
+
+    if budget <= 0:
+        raise ValueError("Budget must be greater than zero.")
+
+    allergen_list = parse_allergens(allergens)
+
+    conn = get_db()
+
+    try:
+        conn.execute(
+            """
+            INSERT INTO profiles (
+                user_id, name, address, city, diet, allergens, budget
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET
+                name = excluded.name,
+                address = excluded.address,
+                city = excluded.city,
+                diet = excluded.diet,
+                allergens = excluded.allergens,
+                budget = excluded.budget
+            """,
+            (
+                user_id,
+                name,
+                address,
+                city,
+                diet,
+                json.dumps(allergen_list),
+                float(budget)
+            )
+        )
+
+        conn.commit()
+
+        return {
+            "message": "Profile saved successfully",
+            "name": name,
+            "city": city,
+            "diet": diet,
+            "budget": float(budget)
+        }
+
+    except Exception:
+        conn.rollback()
+        traceback.print_exc()
+        raise
+
+    finally:
+        conn.close()
+
+
+# ==================================================
 # TOOL 1: SEARCH RESTAURANTS
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def search_restaurants(
@@ -182,7 +344,16 @@ def search_restaurants(
     max_price_band: int = 4
 ) -> dict:
 
-    """Search open restaurants by city, cuisine, rating and price."""
+    """Search restaurants by city, cuisine, rating and price band."""
+
+    if not city.strip():
+        raise ValueError("City is required.")
+
+    if not 0 <= min_rating <= 5:
+        raise ValueError("Rating must be between 0 and 5.")
+
+    if not 1 <= max_price_band <= 4:
+        raise ValueError("Price band must be between 1 and 4.")
 
     conn = get_db()
 
@@ -193,19 +364,20 @@ def search_restaurants(
             WHERE LOWER(city) = LOWER(?)
             AND is_open = 1
             AND COALESCE(rating, 0) >= ?
-            AND COALESCE(price_band, 4) <= ?
+            AND CAST(COALESCE(price_band, '4') AS INTEGER) <= ?
         """
 
-        params = [city, min_rating, max_price_band]
+        params = [city.strip(), min_rating, max_price_band]
 
-        if cuisine:
+        if cuisine.strip():
             query += " AND LOWER(cuisine) LIKE LOWER(?)"
-            params.append(f"%{cuisine}%")
+            params.append(f"%{cuisine.strip()}%")
 
         if veg_only:
             query += """
                 AND EXISTS (
-                    SELECT 1 FROM dishes
+                    SELECT 1
+                    FROM dishes
                     WHERE dishes.restaurant_id = restaurants.id
                     AND LOWER(dishes.veg_type) = 'veg'
                 )
@@ -224,14 +396,16 @@ def search_restaurants(
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 2: GET MENU
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def get_menu(restaurant_id: str) -> dict:
 
     """Get all dishes and prices for a restaurant."""
+
+    restaurant_id = str(restaurant_id).strip()
 
     conn = get_db()
 
@@ -242,7 +416,7 @@ def get_menu(restaurant_id: str) -> dict:
         ).fetchone()
 
         if not restaurant:
-            raise ValueError("Restaurant not found")
+            raise ValueError("Restaurant not found.")
 
         dishes = conn.execute(
             """
@@ -254,37 +428,48 @@ def get_menu(restaurant_id: str) -> dict:
             (restaurant_id,)
         ).fetchall()
 
+        result = []
+
+        for dish in dishes:
+            item = dict(dish)
+            item["allergens"] = parse_allergens(item.get("allergens"))
+            result.append(item)
+
         return {
             "restaurant": dict(restaurant),
-            "dishes": [
-                {
-                    **dict(dish),
-                    "allergens": json.loads(dish["allergens"] or "[]")
-                }
-                for dish in dishes
-            ]
+            "dishes": result
         }
 
     finally:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 3: ADD TO CART
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
-def add_to_cart(dish_id: str, quantity: int = 1) -> dict:
+def add_to_cart(
+    dish_id: str,
+    quantity: int = 1
+) -> dict:
 
-    """Add a food item to the authenticated user's cart."""
+    """Add a dish to the authenticated user's cart."""
+
+    dish_id = str(dish_id).strip()
+
+    if not dish_id:
+        raise ValueError("Dish ID is required.")
 
     if quantity < 1 or quantity > 20:
-        raise ValueError("Quantity must be between 1 and 20")
+        raise ValueError("Quantity must be between 1 and 20.")
 
     user_id = current_user_id()
     conn = get_db()
 
     try:
+        conn.execute("BEGIN IMMEDIATE")
+
         profile = get_profile(conn, user_id)
 
         dish = conn.execute(
@@ -293,7 +478,7 @@ def add_to_cart(dish_id: str, quantity: int = 1) -> dict:
         ).fetchone()
 
         if not dish:
-            raise ValueError("Dish not found")
+            raise ValueError("Dish not found.")
 
         restaurant = conn.execute(
             "SELECT * FROM restaurants WHERE id = ?",
@@ -301,7 +486,7 @@ def add_to_cart(dish_id: str, quantity: int = 1) -> dict:
         ).fetchone()
 
         if not restaurant or not restaurant["is_open"]:
-            raise ValueError("Restaurant is closed")
+            raise ValueError("Restaurant is closed.")
 
         safe, reason = check_dish_safety(dish, profile)
 
@@ -318,7 +503,7 @@ def add_to_cart(dish_id: str, quantity: int = 1) -> dict:
             (user_id,)
         ).fetchone()
 
-        existing = conn.execute(
+        other_restaurant = conn.execute(
             """
             SELECT dishes.restaurant_id
             FROM cart_items
@@ -329,11 +514,25 @@ def add_to_cart(dish_id: str, quantity: int = 1) -> dict:
             (cart["id"],)
         ).fetchone()
 
-        if existing and existing["restaurant_id"] != dish["restaurant_id"]:
+        if (
+            other_restaurant
+            and other_restaurant["restaurant_id"] != dish["restaurant_id"]
+        ):
             raise ValueError(
                 "Your cart contains dishes from another restaurant. "
-                "Clear the cart before switching restaurants."
+                "Clear your cart before switching restaurants."
             )
+
+        existing = conn.execute(
+            """
+            SELECT quantity FROM cart_items
+            WHERE cart_id = ? AND dish_id = ?
+            """,
+            (cart["id"], dish_id)
+        ).fetchone()
+
+        if existing and existing["quantity"] + quantity > 20:
+            raise ValueError("Maximum total quantity for one dish is 20.")
 
         conn.execute(
             """
@@ -350,27 +549,26 @@ def add_to_cart(dish_id: str, quantity: int = 1) -> dict:
         return {
             "message": "Item added successfully",
             "dish": dish["name"],
+            "dish_id": dish_id,
             "quantity_added": quantity
         }
 
     except Exception:
-        print("\n========== ADD TO CART BACKEND ERROR ==========")
-        traceback.print_exc()
-        print("===============================================\n")
+        conn.rollback()
         raise
 
     finally:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 4: VIEW CART
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def view_cart() -> dict:
 
-    """View the authenticated user's cart and total."""
+    """View the authenticated user's cart."""
 
     user_id = current_user_id()
     conn = get_db()
@@ -387,7 +585,7 @@ def view_cart() -> dict:
         rows = conn.execute(
             """
             SELECT
-                dishes.id,
+                dishes.id AS dish_id,
                 dishes.name,
                 dishes.price,
                 cart_items.quantity,
@@ -402,7 +600,7 @@ def view_cart() -> dict:
         ).fetchall()
 
         items = [dict(row) for row in rows]
-        total = sum(item["subtotal"] for item in items)
+        total = sum(float(item["subtotal"]) for item in items)
 
         return {
             "items": items,
@@ -413,14 +611,14 @@ def view_cart() -> dict:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 5: CLEAR CART
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def clear_cart() -> dict:
 
-    """Remove all items from the authenticated user's cart."""
+    """Clear the authenticated user's cart."""
 
     user_id = current_user_id()
     conn = get_db()
@@ -450,23 +648,21 @@ def clear_cart() -> dict:
         }
 
     except Exception:
-        print("\n========== CLEAR CART BACKEND ERROR ==========")
-        traceback.print_exc()
-        print("==============================================\n")
+        conn.rollback()
         raise
 
     finally:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 6: PREVIEW ORDER
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def preview_order() -> dict:
 
-    """Preview the cart and create a confirmation ID."""
+    """Preview the cart and create an order confirmation ID."""
 
     user_id = current_user_id()
     conn = get_db()
@@ -480,7 +676,7 @@ def preview_order() -> dict:
         ).fetchone()
 
         if not cart:
-            raise ValueError("Your cart is empty")
+            raise ValueError("Your cart is empty.")
 
         rows = conn.execute(
             """
@@ -491,6 +687,7 @@ def preview_order() -> dict:
                 dishes.veg_type,
                 dishes.jain_friendly,
                 dishes.allergens,
+                dishes.prep_minutes,
                 cart_items.quantity,
                 dishes.restaurant_id
             FROM cart_items
@@ -501,7 +698,7 @@ def preview_order() -> dict:
         ).fetchall()
 
         if not rows:
-            raise ValueError("Your cart is empty")
+            raise ValueError("Your cart is empty.")
 
         restaurant_id = rows[0]["restaurant_id"]
 
@@ -511,14 +708,15 @@ def preview_order() -> dict:
         ).fetchone()
 
         if not restaurant or not restaurant["is_open"]:
-            raise ValueError("Restaurant is closed")
+            raise ValueError("Restaurant is closed.")
 
         items = []
+        prep_minutes = 0
 
         for row in rows:
 
             if row["restaurant_id"] != restaurant_id:
-                raise ValueError("Cart must contain one restaurant only")
+                raise ValueError("Cart must contain one restaurant only.")
 
             safe, reason = check_dish_safety(row, profile)
 
@@ -529,30 +727,36 @@ def preview_order() -> dict:
                 "dish_id": row["dish_id"],
                 "name": row["name"],
                 "quantity": row["quantity"],
-                "price": row["price"]
+                "price": row["price"],
+                "subtotal": round(
+                    float(row["price"]) * row["quantity"], 2
+                )
             })
 
-        total = sum(
-            item["price"] * item["quantity"]
-            for item in items
-        )
-
-        if total > profile["budget"]:
-            raise ValueError("Order exceeds your profile budget")
-
-        if total > 2000:
-            raise ValueError(
-                "Order exceeds ₹2,000. Additional confirmation is required."
+            prep_minutes = max(
+                prep_minutes,
+                row["prep_minutes"] or 0
             )
+
+        total = sum(item["subtotal"] for item in items)
+
+        if total > float(profile["budget"]):
+            raise ValueError("Order exceeds your profile budget.")
 
         confirmation_id = str(uuid.uuid4())
         expires_at = int(time.time()) + 600
 
         conn.execute(
             """
-            INSERT INTO order_confirmations
-            (confirmation_id, user_id, restaurant_id,
-             items, total, expires_at, used)
+            INSERT INTO order_confirmations (
+                confirmation_id,
+                user_id,
+                restaurant_id,
+                items,
+                total,
+                expires_at,
+                used
+            )
             VALUES (?, ?, ?, ?, ?, ?, 0)
             """,
             (
@@ -573,27 +777,31 @@ def preview_order() -> dict:
             "total": round(total, 2),
             "confirmation_id": confirmation_id,
             "expires_in_seconds": 600,
-            "message": "Ask the user for explicit approval before placing the order."
+            "prep_minutes": prep_minutes,
+            "high_value_confirmation_required": total > 2000,
+            "message": (
+                "Order exceeds Rs. 2000. Obtain explicit user approval."
+                if total > 2000
+                else "Review the order and ask the user for approval."
+            )
         }
 
     except Exception:
-        print("\n========== PREVIEW ORDER BACKEND ERROR ==========")
-        traceback.print_exc()
-        print("==================================================\n")
+        conn.rollback()
         raise
 
     finally:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 7: PLACE ORDER
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def place_order(confirmation_id: str) -> dict:
 
-    """Place an order only with a valid, unused confirmation ID."""
+    """Place an order using a valid, unused confirmation ID."""
 
     user_id = current_user_id()
     conn = get_db()
@@ -613,10 +821,17 @@ def place_order(confirmation_id: str) -> dict:
         ).fetchone()
 
         if not confirmation:
-            raise ValueError("Invalid or already used confirmation ID")
+            raise ValueError("Invalid or already used confirmation ID.")
 
-        if int(time.time()) > confirmation["expires_at"]:
-            raise ValueError("Confirmation ID has expired")
+        if time.time() > confirmation["expires_at"]:
+            raise ValueError("Confirmation ID has expired.")
+
+        if (
+            confirmation["restaurant_id"] is None
+            or confirmation["items"] is None
+            or confirmation["total"] is None
+        ):
+            raise ValueError("Confirmation data is incomplete.")
 
         restaurant = conn.execute(
             "SELECT is_open FROM restaurants WHERE id = ?",
@@ -624,43 +839,82 @@ def place_order(confirmation_id: str) -> dict:
         ).fetchone()
 
         if not restaurant or not restaurant["is_open"]:
-            raise ValueError("Restaurant is closed")
+            raise ValueError("Restaurant is closed.")
 
         items = json.loads(confirmation["items"])
+
+        if not items:
+            raise ValueError("Order contains no items.")
+
         profile = get_profile(conn, user_id)
 
+        current_items = []
+        total = 0
+
         for item in items:
+
             dish = conn.execute(
                 "SELECT * FROM dishes WHERE id = ?",
-                (item["dish_id"],)
+                (str(item["dish_id"]),)
             ).fetchone()
 
             if not dish:
-                raise ValueError("A dish is no longer available")
+                raise ValueError("A dish is no longer available.")
 
             safe, reason = check_dish_safety(dish, profile)
 
             if not safe:
                 raise ValueError(reason)
 
+            if dish["restaurant_id"] != confirmation["restaurant_id"]:
+                raise ValueError("Invalid restaurant in order.")
+
+            subtotal = float(dish["price"]) * int(item["quantity"])
+            total += subtotal
+
+            current_items.append({
+                "dish_id": dish["id"],
+                "name": dish["name"],
+                "quantity": int(item["quantity"]),
+                "price": dish["price"],
+                "subtotal": round(subtotal, 2)
+            })
+
+        if abs(total - float(confirmation["total"])) > 0.01:
+            raise ValueError(
+                "Order price changed. Please preview your cart again."
+            )
+
+        if total > float(profile["budget"]):
+            raise ValueError("Order exceeds your profile budget.")
+
         cursor = conn.execute(
             """
-            INSERT INTO orders
-            (user_id, restaurant_id, items, total, status)
+            INSERT INTO orders (
+                user_id,
+                restaurant_id,
+                items,
+                total,
+                status
+            )
             VALUES (?, ?, ?, ?, 'PLACED')
             """,
             (
                 user_id,
                 confirmation["restaurant_id"],
-                confirmation["items"],
-                confirmation["total"]
+                json.dumps(current_items),
+                round(total, 2)
             )
         )
 
         order_id = cursor.lastrowid
 
         conn.execute(
-            "UPDATE order_confirmations SET used = 1 WHERE confirmation_id = ?",
+            """
+            UPDATE order_confirmations
+            SET used = 1
+            WHERE confirmation_id = ?
+            """,
             (confirmation_id,)
         )
 
@@ -681,7 +935,8 @@ def place_order(confirmation_id: str) -> dict:
             "message": "Order placed successfully",
             "order_id": order_id,
             "status": "PLACED",
-            "total": confirmation["total"]
+            "total": round(total, 2),
+            "items": current_items
         }
 
     except Exception:
@@ -692,9 +947,9 @@ def place_order(confirmation_id: str) -> dict:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 8: TRACK ORDER
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def track_order(order_id: int) -> dict:
@@ -715,52 +970,36 @@ def track_order(order_id: int) -> dict:
         ).fetchone()
 
         if not order:
-            raise ValueError("Order not found")
+            raise ValueError("Order not found.")
 
-        statuses = [
-            "PLACED",
-            "ACCEPTED",
-            "PREPARING",
-            "OUT_FOR_DELIVERY",
-            "DELIVERED"
-        ]
+        result = dict(order)
 
-        current = order["status"]
+        try:
+            result["items"] = json.loads(result["items"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            result["items"] = []
 
-        if current in statuses and current != "DELIVERED":
-            next_status = statuses[statuses.index(current) + 1]
-
-            conn.execute(
-                "UPDATE orders SET status = ? WHERE id = ? AND user_id = ?",
-                (next_status, order_id, user_id)
-            )
-
-            conn.commit()
-            current = next_status
-
-        return {
-            "order_id": order_id,
-            "status": current,
-            "total": order["total"]
-        }
+        return result
 
     finally:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # TOOL 9: CANCEL ORDER
-# --------------------------------------------------
+# ==================================================
 
 @mcp.tool()
 def cancel_order(order_id: int) -> dict:
 
-    """Cancel an order if it has not progressed beyond ACCEPTED."""
+    """Cancel an order if its status is PLACED or ACCEPTED."""
 
     user_id = current_user_id()
     conn = get_db()
 
     try:
+        conn.execute("BEGIN IMMEDIATE")
+
         order = conn.execute(
             """
             SELECT *
@@ -771,10 +1010,12 @@ def cancel_order(order_id: int) -> dict:
         ).fetchone()
 
         if not order:
-            raise ValueError("Order not found")
+            raise ValueError("Order not found.")
 
         if order["status"] not in ["PLACED", "ACCEPTED"]:
-            raise ValueError("This order can no longer be cancelled")
+            raise ValueError(
+                "This order can no longer be cancelled."
+            )
 
         conn.execute(
             """
@@ -793,13 +1034,17 @@ def cancel_order(order_id: int) -> dict:
             "message": "Order cancelled successfully"
         }
 
+    except Exception:
+        conn.rollback()
+        raise
+
     finally:
         conn.close()
 
 
-# --------------------------------------------------
+# ==================================================
 # START MCP SERVER
-# --------------------------------------------------
+# ==================================================
 
 if __name__ == "__main__":
 
